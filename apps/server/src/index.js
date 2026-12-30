@@ -184,6 +184,73 @@ try {
   initDb();
 }
 
+// One-time operational change. The input contains only individually salted
+// bcrypt digests, bound to this service and this specific release.
+function rotateExistingStaff20261230() {
+  const input = process.env.MENTOR_STAFF_ROTATION_20261230;
+  delete process.env.MENTOR_STAFF_ROTATION_20261230;
+  if (!input) return;
+  const { service, release, expires, digests } = JSON.parse(input);
+  if (!service || service !== process.env.RENDER_SERVICE_ID ||
+      !release || release !== process.env.RENDER_GIT_COMMIT ||
+      !Number.isSafeInteger(expires) || expires <= Date.now() ||
+      DB_PATH !== '/var/data/db.sqlite' || DB_PATH !== PRIMARY_DB_PATH) {
+    throw new Error('scope');
+  }
+
+  const key = 'migration:staff_rotation_20261230';
+  const apply = db.transaction(() => {
+    if (db.prepare('SELECT 1 FROM app_settings WHERE key=?').get(key)) return { alreadyApplied: true };
+    const director = db.prepare("SELECT id FROM users WHERE username='admin' AND role='director'").get();
+    if (!director) throw new Error('director');
+    // Exclude family-linked IDs even when legacy data has an incorrect role.
+    const eligible = `
+      role IN ('lead','mentor','admin')
+      AND lower(trim(username)) <> 'admin' AND trim(username) <> ''
+      AND trim(coalesce(display_name,'')) <> '원장'
+      AND NOT EXISTS (SELECT 1 FROM parent_links WHERE parent_user_id = users.id)
+      AND NOT EXISTS (SELECT 1 FROM parent_credentials pc
+                      WHERE pc.user_id = users.id OR pc.username = users.username)
+      AND NOT EXISTS (SELECT 1 FROM students s WHERE s.external_id = trim(users.username))
+    `;
+    const byId = db.prepare(`SELECT id,role,is_active FROM users WHERE ${eligible} ORDER BY id`);
+    const targets = byId.all();
+    const expected = db.prepare("SELECT count(*) AS n FROM users WHERE role IN ('lead','mentor','admin')").get().n;
+    const hashes = digests.split(',').map(part => '$2b$10$' + part);
+    if (!targets.length || targets.length > hashes.length ||
+        new Set(hashes).size !== hashes.length ||
+        hashes.some(h => !/^\$2b\$10\$[./a-zA-Z0-9]{53}$/.test(h))) throw new Error('input');
+    const changes = () => db.prepare('SELECT total_changes() AS n').get().n;
+    const start = changes();
+    const update = db.prepare(`UPDATE users SET password_hash=?, updated_at=datetime('now')
+      WHERE id=? AND role=? AND ${eligible}`);
+    const check = db.prepare('SELECT 1 FROM users WHERE id=? AND password_hash=? AND role=? AND is_active IS ?');
+    const audit = db.prepare(`INSERT INTO audit_logs (user_id,action,entity,entity_id,details_json)
+        VALUES (?, 'password_rotation', 'user', ?, ?)`);
+    const counts = { lead: 0, mentor: 0, admin: 0, inactive: 0, excluded: expected - targets.length };
+    for (const [i, u] of targets.entries()) {
+      if (update.run(hashes[i], u.id, u.role).changes !== 1) throw new Error('row');
+      audit.run(u.id, u.id, JSON.stringify({ source: key, role: u.role }));
+      counts[u.role]++;
+      if (u.is_active !== 1) counts.inactive++;
+    }
+    db.prepare("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,datetime('now'))")
+      .run(key, JSON.stringify(counts));
+    // Reject unexpected side effects, including writes made by triggers.
+    if (changes() - start !== targets.length * 2 + 1 ||
+        !targets.every((u,i) => check.get(u.id,hashes[i],u.role,u.is_active))) throw new Error('verification');
+    return { ...counts, verified: targets.length };
+  });
+  console.info('[staff-rotation-20261230] committed', JSON.stringify(apply.immediate()));
+}
+
+try {
+  rotateExistingStaff20261230();
+} catch (error) {
+  const safe = ['scope','director','input','row','verification'].includes(error.message);
+  console.error('[staff-rotation-20261230] aborted', safe ? error.message : (error.code || 'invalid'));
+}
+
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 
